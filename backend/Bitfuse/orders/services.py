@@ -356,6 +356,8 @@ def verify_payment(order, admin, received_amount=None, note=""):
     """
     if order.status == Order.COMPLETED:
         return order
+    if order.status == Order.PAYMENT_VERIFIED:
+        return complete_buy_order(order, admin=admin)
     if order.status not in Order.REVIEWABLE_STATUSES:
         raise OrderError("This order is not awaiting payment verification.")
 

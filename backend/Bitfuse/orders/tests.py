@@ -9,6 +9,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from accounts.models import Notification, PlatformAccount, Rate, Transaction, Wallet
+from accounts.services import BlnkReferenceError
 from .models import Order, OrderAuditLog, OrderSettlement
 from .services import OrderError, complete_sell_order, submit_payment, verify_payment
 
@@ -314,6 +315,32 @@ class BuyPaymentFlowTests(TestCase):
         order.refresh_from_db()
         self.assertEqual(response.status_code, 400)
         self.assertEqual(order.status, Order.PAYMENT_SUBMITTED)
+
+    def test_verified_payment_can_retry_settlement_after_blnk_reference_repair(self):
+        order = self.create_order()
+        submit_payment(order, self.user, "CM123456789")
+        admin_client = APIClient()
+        admin_client.force_authenticate(self.admin)
+
+        with mock.patch(
+            "orders.services.get_platform_account",
+            side_effect=BlnkReferenceError("Platform ledger is missing."),
+        ):
+            response = admin_client.post(
+                reverse("order-verify-payment", args=[order.id]), {"confirm": True}, format="json"
+            )
+
+        order.refresh_from_db()
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(order.status, Order.PAYMENT_VERIFIED)
+
+        response = admin_client.post(
+            reverse("order-verify-payment", args=[order.id]), {"confirm": True}, format="json"
+        )
+
+        order.refresh_from_db()
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(order.status, Order.COMPLETED)
 
     def test_queued_transaction_remains_settling_until_applied(self):
         order = self.create_order()

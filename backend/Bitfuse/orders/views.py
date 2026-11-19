@@ -6,6 +6,7 @@ from rest_framework.generics import get_object_or_404
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from accounts.recaptcha import get_client_ip, verify_recaptcha
+from accounts.services import BlnkReferenceError
 from Bitfuse.throttling import ConfigurableScopedRateThrottle
 
 from accounts.email_notifications import notify_admin
@@ -230,6 +231,20 @@ class VerifyPaymentView(APIView):
                 request.user,
                 received_amount=serializer.validated_data.get("received_amount"),
                 note=serializer.validated_data.get("note", ""),
+            )
+        except BlnkReferenceError:
+            logger.exception(
+                "Could not settle verified order %s because Blnk references are unavailable.",
+                order.reference_number,
+            )
+            return Response(
+                {
+                    "detail": (
+                        "Payment was verified, but settlement is temporarily unavailable. "
+                        "Please contact support; do not submit the payment again."
+                    )
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
         except OrderError as exc:
             return _error(exc)

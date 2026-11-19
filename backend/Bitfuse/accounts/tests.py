@@ -500,6 +500,20 @@ class PasswordResetTests(TestCase):
         self.user.refresh_from_db()
         self.assertTrue(self.user.check_password("NewStrongPassword123!"))
 
+    @mock.patch("accounts.auth_services.send_mail")
+    def test_password_reset_email_links_to_frontend_reset_screen(self, send_mail_mock):
+        with override_settings(FRONTEND_URL="https://app.example.test/"):
+            raw_token = EmailService.send_password_reset_email("reset@example.com")
+
+        send_mail_mock.assert_called_once()
+        email = send_mail_mock.call_args.kwargs
+        reset_url = f"https://app.example.test/reset-password?token={raw_token}"
+        self.assertIn(reset_url, email["message"])
+        self.assertIn(f"href='{reset_url}'", email["html_message"])
+        self.assertIn("Reset my password", email["html_message"])
+        self.assertIn("expires in 1 hour", email["message"])
+        self.assertIn("expires in 1 hour", email["html_message"])
+
     def test_unknown_email_generic_response(self):
         req_resp = self.client.post("/api/v1/auth/password-reset/", {"email": "unknown@example.com", "recaptcha_token": "test-token"}, format="json")
         self.assertEqual(req_resp.status_code, status.HTTP_200_OK)

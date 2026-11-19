@@ -1,10 +1,12 @@
 import hashlib
 import hmac
+from html import escape
 import logging
 import re
 import secrets
 from datetime import timedelta
 from decimal import Decimal
+from urllib.parse import urlencode
 
 import requests
 from django.conf import settings
@@ -467,18 +469,50 @@ class EmailService:
             expires_at=expires_at,
         )
 
-        subject = "Reset your Bitfuse Password"
+        frontend_url = getattr(settings, "FRONTEND_URL", "https://bitfuse.mw").rstrip("/")
+        reset_url = f"{frontend_url}/reset-password?{urlencode({'token': raw_token})}"
+        display_name = user.first_name or user.username
+
+        subject = "Reset your Bitfuse password"
         message = (
-            f"Hello {user.first_name or user.username},\n\n"
-            f"We received a request to reset your password.\n"
-            f"Your password reset token is:\n\n{raw_token}\n\n"
-            f"This token is valid for 1 hour.\n"
-            f"If you did not request a password reset, please ignore this email."
+            f"Hello {display_name},\n\n"
+            f"We received a request to reset your Bitfuse password.\n\n"
+            f"Reset your password using this link:\n{reset_url}\n\n"
+            f"This link expires in 1 hour and can only be used once.\n\n"
+            f"If you did not request a password reset, you can safely ignore this email. "
+            f"Your password will not change unless you use the link.\n\n"
+            f"Bitfuse Support"
+        )
+        escaped_name = escape(display_name)
+        escaped_url = escape(reset_url, quote=True)
+        html_message = (
+            "<!DOCTYPE html><html><body>"
+            "<div style='font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; "
+            "padding: 24px; color: #333;'>"
+            "<h2 style='color: #0052FF;'>Bitfuse</h2>"
+            "<h3>Reset your password</h3>"
+            f"<p>Hello {escaped_name},</p>"
+            "<p>We received a request to reset your Bitfuse password. Use the button below "
+            "to choose a new password.</p>"
+            "<div style='margin: 28px 0;'>"
+            f"<a href='{escaped_url}' style='background-color: #0052FF; color: #ffffff; "
+            "padding: 12px 24px; text-decoration: none; border-radius: 6px; "
+            "font-weight: bold; display: inline-block;'>Reset my password</a>"
+            "</div>"
+            "<p style='font-size: 14px; color: #666;'>This link expires in 1 hour and can "
+            "only be used once.</p>"
+            "<p style='font-size: 14px; color: #666;'>If the button does not work, copy and "
+            f"paste this link into your browser:<br/><a href='{escaped_url}'>{escaped_url}</a></p>"
+            "<p style='font-size: 14px; color: #888;'>If you did not request a password "
+            "reset, you can safely ignore this email. Your password will not change unless "
+            "you use the link.</p>"
+            "</div></body></html>"
         )
 
         send_mail(
             subject=subject,
             message=message,
+            html_message=html_message,
             from_email=settings.DEFAULT_FROM_EMAIL,
             recipient_list=[user.email],
             fail_silently=False,
