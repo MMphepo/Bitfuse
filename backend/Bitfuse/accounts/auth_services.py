@@ -1,6 +1,5 @@
 import hashlib
 import hmac
-from html import escape
 import logging
 import re
 import secrets
@@ -12,10 +11,13 @@ import requests
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.mail import send_mail
+from django.template.loader import render_to_string
 from django.utils import timezone
+from django.utils.encoding import force_bytes, force_str
+from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from rest_framework.exceptions import ValidationError
 
-from .models import EmailVerificationToken, PasswordResetToken, PhoneOTP
+from .models import EmailVerificationToken, PasswordResetToken, PhoneOTP, UserSession
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
@@ -451,12 +453,15 @@ class EmailService:
 
     @classmethod
     def send_password_reset_email(cls, email: str) -> str:
+        if not email or not str(email).strip():
+            return "reset_sent"
+
         try:
             user = User.objects.get(email__iexact=email.strip())
         except User.DoesNotExist:
             return "reset_sent"
 
-        # Invalidate previous tokens
+        # Invalidate previous unused tokens
         PasswordResetToken.objects.filter(user=user, used=False).update(used=True)
 
         raw_token = secrets.token_urlsafe(32)
@@ -469,60 +474,49 @@ class EmailService:
             expires_at=expires_at,
         )
 
+        uidb64 = urlsafe_base64_encode(force_bytes(user.id))
         frontend_url = getattr(settings, "FRONTEND_URL", "https://bitfuse.mw").rstrip("/")
-        reset_url = f"{frontend_url}/reset-password?{urlencode({'token': raw_token})}"
-        display_name = user.first_name or user.username
+        reset_url = f"{frontend_url}/reset-password?{urlencode({'uid': uidb64, 'token': raw_token})}"
+        context = {
+            "name": user.first_name or user.username,
+            "reset_url": reset_url,
+            "current_year": timezone.now().year,
+        }
 
-        subject = "Reset your Bitfuse password"
-        message = (
-            f"Hello {display_name},\n\n"
-            f"We received a request to reset your Bitfuse password.\n\n"
-            f"Reset your password using this link:\n{reset_url}\n\n"
-            f"This link expires in 1 hour and can only be used once.\n\n"
-            f"If you did not request a password reset, you can safely ignore this email. "
-            f"Your password will not change unless you use the link.\n\n"
-            f"Bitfuse Support"
-        )
-        escaped_name = escape(display_name)
-        escaped_url = escape(reset_url, quote=True)
-        html_message = (
-            "<!DOCTYPE html><html><body>"
-            "<div style='font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; "
-            "padding: 24px; color: #333;'>"
-            "<h2 style='color: #0052FF;'>Bitfuse</h2>"
-            "<h3>Reset your password</h3>"
-            f"<p>Hello {escaped_name},</p>"
-            "<p>We received a request to reset your Bitfuse password. Use the button below "
-            "to choose a new password.</p>"
-            "<div style='margin: 28px 0;'>"
-            f"<a href='{escaped_url}' style='background-color: #0052FF; color: #ffffff; "
-            "padding: 12px 24px; text-decoration: none; border-radius: 6px; "
-            "font-weight: bold; display: inline-block;'>Reset my password</a>"
-            "</div>"
-            "<p style='font-size: 14px; color: #666;'>This link expires in 1 hour and can "
-            "only be used once.</p>"
-            "<p style='font-size: 14px; color: #666;'>If the button does not work, copy and "
-            f"paste this link into your browser:<br/><a href='{escaped_url}'>{escaped_url}</a></p>"
-            "<p style='font-size: 14px; color: #888;'>If you did not request a password "
-            "reset, you can safely ignore this email. Your password will not change unless "
-            "you use the link.</p>"
-            "</div></body></html>"
-        )
+        subject = "Reset Your BitFuse Password"
+        html_message = render_to_string("emails/password_reset.html", context)
+        plain_message = render_to_string("emails/password_reset.txt", context)
 
-        send_mail(
+        sent_count = send_mail(
             subject=subject,
-            message=message,
+            message=plain_message,
             html_message=html_message,
             from_email=settings.DEFAULT_FROM_EMAIL,
             recipient_list=[user.email],
             fail_silently=False,
         )
+        logger.info(
+            "[EMAIL_SENT] Password reset email sent to %s (sent_count=%s, backend=%s)",
+            user.email,
+            sent_count,
+            settings.EMAIL_BACKEND,
+        )
         return raw_token
 
     @classmethod
-    def confirm_password_reset(cls, raw_token: str, new_password: str) -> User:
+    def confirm_password_reset(cls, raw_token: str, new_password: str, uid: str = None) -> User:
+        if not raw_token or not str(raw_token).strip():
+            raise ValidationError({"token": ["Invalid or expired password reset token."]})
+
         token_hash = cls._hash_token(raw_token.strip())
         now = timezone.now()
+
+        decoded_user_id = None
+        if uid and str(uid).strip():
+            try:
+                decoded_user_id = force_str(urlsafe_base64_decode(str(uid).strip()))
+            except Exception:
+                raise ValidationError({"token": ["Invalid user identifier or reset link."]})
 
         reset_token = PasswordResetToken.objects.filter(
             token_hash=token_hash,
@@ -533,12 +527,22 @@ class EmailService:
         if not reset_token:
             raise ValidationError({"token": ["Invalid or expired password reset token."]})
 
+        if decoded_user_id and str(reset_token.user.id) != str(decoded_user_id):
+            raise ValidationError({"token": ["Invalid user identifier or reset link."]})
+
         reset_token.used = True
         reset_token.save(update_fields=["used"])
 
         user = reset_token.user
         user.set_password(new_password)
         user.save()
+
+        # Revoke all active sessions for security after password reset
+        UserSession.objects.filter(user=user, is_active=True).update(
+            is_active=False,
+            revoked_at=now,
+        )
+
         return user
 
 
