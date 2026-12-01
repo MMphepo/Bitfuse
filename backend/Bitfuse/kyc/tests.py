@@ -1,4 +1,6 @@
 import io
+from unittest import mock
+
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
@@ -54,6 +56,27 @@ class KYCFlowAndAuthTests(TestCase):
         # Auth endpoint /me/ still succeeds
         me_resp = self.client.get("/api/v1/auth/me/")
         self.assertEqual(me_resp.status_code, status.HTTP_200_OK)
+
+    @mock.patch("accounts.email_notifications.send_mail")
+    def test_kyc_admin_notification_identifies_initiator(self, send_mail):
+        self.user.first_name = "Mphatso"
+        self.user.last_name = "Banda"
+        self.user.save(update_fields=["first_name", "last_name"])
+        self.client.force_authenticate(user=self.user)
+
+        data = {
+            "id_front": self.id_front,
+            "id_back": self.id_back,
+            "selfie": self.selfie,
+            "recaptcha_token": "test-token",
+        }
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post("/api/v1/kyc/submit/", data, format="multipart")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        send_mail.assert_called_once()
+        self.assertIn("Initiated by: Mphatso Banda", send_mail.call_args.args[1])
+        self.assertIn("Mphatso Banda", send_mail.call_args.kwargs["html_message"])
 
     def test_duplicate_pending_kyc_submission_returns_400(self):
         self.client.force_authenticate(user=self.user)

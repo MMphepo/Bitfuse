@@ -528,8 +528,8 @@ class PasswordResetTests(TestCase):
         self.assertEqual(len(sent_email.alternatives), 1)
         html_content, mimetype = sent_email.alternatives[0]
         self.assertEqual(mimetype, "text/html")
-        self.assertIn("Reset Your Password", html_content)
-        self.assertIn("Reset Password", html_content)
+        self.assertIn("Choose a new password", html_content)
+        self.assertIn("Reset password", html_content)
         self.assertIn(f"uid={uidb64}", html_content)
         self.assertIn("token=", html_content)
         self.assertIn("valid for 1 hour", sent_email.body)

@@ -1,0 +1,12 @@
+Bitfuse - Verify your email address
+
+Hello {{ name }},
+
+Thanks for joining Bitfuse. Confirm your email to finish setting up your account:
+{{ verification_url }}
+
+This link expires in {{ expiry_minutes }} minutes.
+If you didn't create a Bitfuse account, you can safely ignore this email.
+
+Bitfuse
+https://bitfuse.mw

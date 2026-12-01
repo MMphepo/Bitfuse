@@ -375,33 +375,14 @@ class EmailService:
         verification_url = f"{frontend_url}/verify-email?token={raw_token}"
 
         subject = "Verify your Bitfuse email address"
-        plain_message = (
-            f"Bitfuse\n\n"
-            f"Verify your email address\n\n"
-            f"Welcome to Bitfuse.\n\n"
-            f"Please verify your email address to complete your account setup.\n\n"
-            f"Verification Link: {verification_url}\n\n"
-            f"This verification link expires in {expiry_minutes} minutes.\n\n"
-            f"If you did not create a Bitfuse account, you can safely ignore this email.\n\n"
-            f"Bitfuse"
-        )
-
-        html_message = (
-            f"<!DOCTYPE html><html><body>"
-            f"<div style='font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; color: #333;'>"
-            f"<h2 style='color: #0052FF;'>Bitfuse</h2>"
-            f"<h3>Verify your email address</h3>"
-            f"<p>Welcome to Bitfuse.</p>"
-            f"<p>Please verify your email address to complete your account setup.</p>"
-            f"<div style='margin: 30px 0;'>"
-            f"<a href='{verification_url}' style='background-color: #0052FF; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;'>Verify my email</a>"
-            f"</div>"
-            f"<p style='font-size: 14px; color: #666;'>This verification link expires in {expiry_minutes} minutes.</p>"
-            f"<p style='font-size: 14px; color: #666;'>Or copy and paste this URL into your browser: <br/><a href='{verification_url}'>{verification_url}</a></p>"
-            f"<p style='font-size: 14px; color: #888;'>If you did not create a Bitfuse account, you can safely ignore this email.</p>"
-            f"</div>"
-            f"</body></html>"
-        )
+        context = {
+            "name": user.first_name or user.username,
+            "verification_url": verification_url,
+            "expiry_minutes": expiry_minutes,
+            "current_year": timezone.now().year,
+        }
+        plain_message = render_to_string("emails/email_verification.txt", context)
+        html_message = render_to_string("emails/email_verification.html", context)
 
         try:
             sent_count = send_mail(

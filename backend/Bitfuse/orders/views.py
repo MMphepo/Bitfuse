@@ -9,7 +9,7 @@ from accounts.recaptcha import get_client_ip, verify_recaptcha
 from accounts.services import BlnkReferenceError
 from Bitfuse.throttling import ConfigurableScopedRateThrottle
 
-from accounts.email_notifications import notify_admin
+from accounts.email_notifications import notify_admin, user_display_name
 from accounts.models import Rate
 from .models import Order
 from .payment_methods import payment_methods
@@ -63,9 +63,10 @@ def _error(exc):
 def _notify_order_created(order):
     notify_admin(
         f"New {order.order_type} trade order",
-        f"A {order.order_type} trade order was created by {order.user.username} "
-        f"(user ID: {order.user_id}). Reference: {order.reference_number}. "
+        f"A {order.order_type} trade order was created. "
+        f"User ID: {order.user_id}. Reference: {order.reference_number}. "
         f"Amount: {order.usdt_amount} USDT. Status: {order.status}.",
+        initiator=user_display_name(order.user),
     )
 
 

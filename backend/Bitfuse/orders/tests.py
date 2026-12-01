@@ -82,12 +82,18 @@ class BuyPaymentFlowTests(TestCase):
 
     @mock.patch("accounts.email_notifications.send_mail")
     def test_buy_order_sends_admin_notification(self, send_mail):
+        self.user.first_name = "John"
+        self.user.last_name = "Doe"
+        self.user.save(update_fields=["first_name", "last_name"])
+
         with self.captureOnCommitCallbacks(execute=True):
             order = self.create_order()
 
         send_mail.assert_called_once()
         self.assertEqual(send_mail.call_args.args[3], ["maathmphepo80@gmail.com"])
         self.assertIn(order.reference_number, send_mail.call_args.args[1])
+        self.assertIn("Initiated by: John Doe", send_mail.call_args.args[1])
+        self.assertIn("John Doe", send_mail.call_args.kwargs["html_message"])
         self.assertIn("buy", send_mail.call_args.args[0])
 
     @mock.patch("accounts.email_notifications.send_mail")

@@ -10,7 +10,7 @@ from rest_framework.views import APIView
 from accounts.recaptcha import get_client_ip, verify_recaptcha
 from Bitfuse.throttling import ConfigurableScopedRateThrottle
 
-from accounts.email_notifications import notify_admin
+from accounts.email_notifications import notify_admin, user_display_name
 from .models import KYCReviewAction, KYCSubmission
 from .serializers import (
     KYCAdminDetailSerializer,
@@ -319,8 +319,9 @@ class KYCSubmitView(generics.CreateAPIView):
             existing.save()
             notify_admin(
                 "KYC submission received",
-                f"A KYC submission was received from {request.user.username} "
-                f"(user ID: {request.user.pk}). Submission ID: {existing.pk}.",
+                f"A KYC submission was received. User ID: {request.user.pk}. "
+                f"Submission ID: {existing.pk}.",
+                initiator=user_display_name(request.user),
             )
 
             if request.user.verification_status != "pending":
@@ -339,8 +340,9 @@ class KYCSubmitView(generics.CreateAPIView):
         )
         notify_admin(
             "KYC submission received",
-            f"A KYC submission was received from {request.user.username} "
-            f"(user ID: {request.user.pk}). Submission ID: {submission.pk}.",
+            f"A KYC submission was received. User ID: {request.user.pk}. "
+            f"Submission ID: {submission.pk}.",
+            initiator=user_display_name(request.user),
         )
         if request.user.verification_status != "pending":
             request.user.verification_status = "pending"
