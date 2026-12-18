@@ -711,6 +711,24 @@ class PasswordResetTests(TestCase):
         )
         self.assertEqual(response.status_code, status.HTTP_200_OK)
 
+    def test_legacy_password_reset_applies_user_attribute_validators(self):
+        raw_token = EmailService.send_password_reset_email(self.user.email)
+        response = self.client.post(
+            "/api/v1/auth/password-reset/confirm/",
+            {
+                "uid": urlsafe_base64_encode(force_bytes(self.user.id)),
+                "token": raw_token,
+                "new_password": "resetuser!1",
+                "confirm_password": "resetuser!1",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("new_password", response.data["errors"])
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password("OldPassword123!"))
+
 
 class FirstLoginEmailOTPTests(TestCase):
     def setUp(self):
@@ -1130,6 +1148,92 @@ class SessionAndInactivityTests(TestCase):
             password="ValidPassword123!",
             first_login_email_verified=True,
         )
+
+    def test_real_access_token_without_session_key_is_rejected(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        refresh = RefreshToken.for_user(self.user)
+        access = refresh.access_token
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {access}")
+        response = self.client.get("/api/v1/auth/me/")
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(response.data["code"], "SESSION_REVOKED")
+
+    def test_real_access_token_referencing_another_users_session_is_rejected(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        other_user = User.objects.create_user(
+            username="other_session_user",
+            email="other-session@example.com",
+            password="ValidPassword123!",
+            first_login_email_verified=True,
+        )
+        refresh = RefreshToken.for_user(self.user)
+        other_session = UserSession.objects.create(
+            user=other_user,
+            current_jti="other-user-refresh-jti",
+        )
+        access = refresh.access_token
+        access["session_key"] = str(other_session.session_key)
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {access}")
+        response = self.client.get("/api/v1/auth/me/")
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(response.data["code"], "SESSION_REVOKED")
+
+    def test_real_access_token_referencing_revoked_session_is_rejected(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        refresh = RefreshToken.for_user(self.user)
+        session = UserSession.objects.create(
+            user=self.user,
+            current_jti=refresh["jti"],
+            is_active=False,
+            revoked_at=timezone.now(),
+        )
+        access = refresh.access_token
+        access["session_key"] = str(session.session_key)
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {access}")
+        response = self.client.get("/api/v1/auth/me/")
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(response.data["code"], "SESSION_REVOKED")
+
+    def test_real_access_token_referencing_valid_owned_session_is_accepted(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        refresh = RefreshToken.for_user(self.user)
+        session = UserSession.objects.create(
+            user=self.user,
+            current_jti=refresh["jti"],
+            is_active=True,
+        )
+        access = refresh.access_token
+        access["session_key"] = str(session.session_key)
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {access}")
+        response = self.client.get("/api/v1/auth/me/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        session.refresh_from_db()
+        self.assertTrue(session.is_active)
+
+    def test_real_access_token_with_malformed_session_key_is_rejected(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        refresh = RefreshToken.for_user(self.user)
+        access = refresh.access_token
+        access["session_key"] = "not-a-uuid"
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {access}")
+        response = self.client.get("/api/v1/auth/me/")
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(response.data["code"], "SESSION_REVOKED")
 
     def test_login_creates_usersession(self):
         resp = self.client.post(

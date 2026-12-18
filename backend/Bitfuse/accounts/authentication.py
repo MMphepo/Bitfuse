@@ -1,4 +1,6 @@
 from datetime import timedelta
+from uuid import UUID
+
 from django.conf import settings
 from django.utils import timezone
 from rest_framework.exceptions import AuthenticationFailed
@@ -47,28 +49,48 @@ class CustomJWTAuthentication(JWTAuthentication):
             )
 
         session_key = validated_token.get("session_key")
-        if session_key:
-            session = UserSession.objects.filter(session_key=session_key, is_active=True).first()
-            if not session:
-                raise AuthenticationFailed("Your session has been revoked or expired.", code="SESSION_REVOKED")
+        if not session_key:
+            raise AuthenticationFailed(
+                "Your session could not be verified.",
+                code="SESSION_REVOKED",
+            )
 
-            now = timezone.now()
-            max_lifetime = timedelta(hours=getattr(settings, "SESSION_MAX_LIFETIME_HOURS", 24))
-            if now - session.created_at > max_lifetime:
-                session.is_active = False
-                session.revoked_at = now
-                session.save(update_fields=["is_active", "revoked_at"])
-                raise AuthenticationFailed("Your session has reached its maximum lifetime limit.", code="SESSION_EXPIRED")
+        try:
+            session_uuid = UUID(str(session_key))
+        except (ValueError, TypeError, AttributeError):
+            raise AuthenticationFailed(
+                "Your session could not be verified.",
+                code="SESSION_REVOKED",
+            )
 
-            inactivity_timeout = timedelta(minutes=getattr(settings, "SESSION_INACTIVITY_TIMEOUT_MINUTES", 15))
-            if now - session.last_activity > inactivity_timeout:
-                session.is_active = False
-                session.revoked_at = now
-                session.save(update_fields=["is_active", "revoked_at"])
-                raise AuthenticationFailed("Your session has expired due to inactivity.", code="SESSION_EXPIRED")
+        session = UserSession.objects.filter(
+            session_key=session_uuid,
+            user=user,
+            is_active=True,
+        ).first()
+        if not session:
+            raise AuthenticationFailed(
+                "Your session has been revoked or expired.",
+                code="SESSION_REVOKED",
+            )
 
-            if not is_background_request(request):
-                session.last_activity = now
-                session.save(update_fields=["last_activity"])
+        now = timezone.now()
+        max_lifetime = timedelta(hours=getattr(settings, "SESSION_MAX_LIFETIME_HOURS", 24))
+        if now - session.created_at > max_lifetime:
+            session.is_active = False
+            session.revoked_at = now
+            session.save(update_fields=["is_active", "revoked_at"])
+            raise AuthenticationFailed("Your session has reached its maximum lifetime limit.", code="SESSION_EXPIRED")
+
+        inactivity_timeout = timedelta(minutes=getattr(settings, "SESSION_INACTIVITY_TIMEOUT_MINUTES", 15))
+        if now - session.last_activity > inactivity_timeout:
+            session.is_active = False
+            session.revoked_at = now
+            session.save(update_fields=["is_active", "revoked_at"])
+            raise AuthenticationFailed("Your session has expired due to inactivity.", code="SESSION_EXPIRED")
+
+        if not is_background_request(request):
+            session.last_activity = now
+            session.save(update_fields=["last_activity"])
 
         return user, validated_token

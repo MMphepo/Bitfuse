@@ -475,11 +475,6 @@ class EmailService:
         if not raw_token or not str(raw_token).strip():
             raise ValidationError({"token": ["Invalid or expired password reset token."]})
 
-        try:
-            validate_password(new_password)
-        except DjangoValidationError as exc:
-            raise ValidationError({"new_password": list(exc.messages)})
-
         decoded_user_id = None
         if uid:
             try:
@@ -498,6 +493,11 @@ class EmailService:
                 raise ValidationError({"token": ["Invalid or expired password reset token."]})
             if decoded_user_id and str(reset_token.user.id) != str(decoded_user_id):
                 raise ValidationError({"token": ["Invalid user identifier or reset link."]})
+
+            try:
+                validate_password(new_password, user=reset_token.user)
+            except DjangoValidationError as exc:
+                raise ValidationError({"new_password": list(exc.messages)})
 
             reset_token.used = True
             reset_token.save(update_fields=["used"])
