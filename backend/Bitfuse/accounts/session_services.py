@@ -9,7 +9,7 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken, TokenError
 
 from .authentication import is_background_request
-from .models import UserSession
+from .models import User, UserSession
 
 
 def extract_client_ip(request):
@@ -32,6 +32,12 @@ def extract_user_agent(request):
 
 def create_user_session(user, request=None):
     """Creates a new UserSession and returns (session, refresh_token)."""
+    if not user.first_login_email_verified:
+        raise AuthenticationFailed(
+            "Email verification is required before signing in.",
+            code="EMAIL_VERIFICATION_REQUIRED",
+        )
+
     refresh = RefreshToken.for_user(user)
 
     ip_addr = extract_client_ip(request)
@@ -69,15 +75,32 @@ class CustomTokenRefreshView(APIView):
 
         now = timezone.now()
 
-        with transaction.atomic():
-            session = None
-            if session_key:
-                session = UserSession.objects.select_for_update().filter(session_key=session_key).first()
-            elif jti:
-                session = UserSession.objects.select_for_update().filter(current_jti=jti).first()
+        session_lookup = UserSession.objects.filter(is_active=True)
+        if session_key:
+            session_hint = session_lookup.filter(session_key=session_key).first()
+        elif jti:
+            session_hint = session_lookup.filter(current_jti=jti).first()
+        else:
+            session_hint = None
 
-            if not session or not session.is_active:
+        if not session_hint:
+            raise AuthenticationFailed("Your session has been revoked or expired.", code="SESSION_EXPIRED")
+
+        with transaction.atomic():
+            session_user = User.objects.select_for_update().filter(
+                pk=session_hint.user_id
+            ).first()
+            session = UserSession.objects.select_for_update().filter(
+                pk=session_hint.pk,
+                is_active=True,
+            ).first()
+            if not session or not session_user:
                 raise AuthenticationFailed("Your session has been revoked or expired.", code="SESSION_EXPIRED")
+            if not session_user.first_login_email_verified:
+                raise AuthenticationFailed(
+                    "Email verification is required before signing in.",
+                    code="EMAIL_VERIFICATION_REQUIRED",
+                )
 
             max_lifetime = timedelta(hours=getattr(settings, "SESSION_MAX_LIFETIME_HOURS", 24))
             if now - session.created_at > max_lifetime:
@@ -105,7 +128,7 @@ class CustomTokenRefreshView(APIView):
                 raise AuthenticationFailed("Refresh token is invalid or has already been used.", code="TOKEN_INVALID")
 
             # Generate new rotated token pair for the user and associate with session
-            new_refresh = RefreshToken.for_user(session.user)
+            new_refresh = RefreshToken.for_user(session_user)
             new_refresh["session_key"] = str(session.session_key)
             new_access = new_refresh.access_token
             new_access["session_key"] = str(session.session_key)

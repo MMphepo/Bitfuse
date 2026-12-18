@@ -1,6 +1,4 @@
 from django.contrib.auth import get_user_model
-from django.contrib.auth.password_validation import validate_password
-from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import generics, permissions, status, serializers
 from rest_framework.exceptions import ValidationError
 from Bitfuse.throttling import ConfigurableScopedRateThrottle
@@ -10,7 +8,7 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken, TokenError
 
 from django.utils import timezone
-from .models import Notification, Transaction, UserSession, Wallet
+from .models import EmailOTPChallenge, Notification, Transaction, UserSession, Wallet
 from .session_services import create_user_session
 from .serializers import (
     NotificationSerializer,
@@ -23,6 +21,8 @@ from .serializers import (
 )
 from .auth_services import (
     CaptchaService,
+    EmailOTPDeliveryError,
+    EmailOTPService,
     EmailService,
     GoogleAuthService,
     OTPService,
@@ -55,25 +55,27 @@ class RegisterView(generics.CreateAPIView):
 
         user = serializer.save()
 
-        # Send verification email asynchronously / inline
         try:
-            EmailService.send_verification_email(user)
-        except Exception as exc:
-            import logging
-            logging.getLogger(__name__).warning("Failed to send verification email on register: %s", exc)
-
-        session, refresh = create_user_session(user, request)
+            EmailOTPService.start_challenge(
+                user,
+                EmailOTPChallenge.PURPOSE_FIRST_LOGIN,
+            )
+        except EmailOTPDeliveryError:
+            return Response(
+                {
+                    "success": False,
+                    "message": "Verification email could not be sent. Please request another code.",
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
         return Response(
             {
                 "success": True,
-                "message": "Account created successfully. Please check your email to verify your account.",
+                "message": "Account created. Enter the email verification code to finish signing in.",
                 "data": {
-                    "user": UserSerializer(user).data,
-                    "tokens": {
-                        "refresh": str(refresh),
-                        "access": str(refresh.access_token),
-                    },
+                    "email": user.email,
+                    "verification_required": True,
                 },
             },
             status=status.HTTP_201_CREATED,
@@ -123,8 +125,10 @@ class LoginView(APIView):
                 status=status.HTTP_401_UNAUTHORIZED,
             )
 
-        session, refresh = create_user_session(user, request)
+        if not user.first_login_email_verified:
+            return self._verification_required(user)
 
+        session, refresh = create_user_session(user, request)
         return Response(
             {
                 "success": True,
@@ -135,6 +139,33 @@ class LoginView(APIView):
                         "refresh": str(refresh),
                         "access": str(refresh.access_token),
                     },
+                },
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def _verification_required(self, user):
+        try:
+            EmailOTPService.start_challenge(
+                user,
+                EmailOTPChallenge.PURPOSE_FIRST_LOGIN,
+            )
+        except EmailOTPDeliveryError:
+            return Response(
+                {
+                    "success": False,
+                    "message": "Verification email could not be sent. Please request another code.",
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        return Response(
+            {
+                "success": True,
+                "message": "Email verification is required before signing in.",
+                "data": {
+                    "email": user.email,
+                    "verification_required": True,
                 },
             },
             status=status.HTTP_200_OK,
@@ -292,11 +323,6 @@ class RequestOTPView(APIView):
             "resend_after": otp_result["resend_after"],
         }
 
-        # Surface dev code in test/console mode
-        from django.conf import settings
-        if getattr(settings, "TESTING", False) or getattr(settings, "SMS_PROVIDER", "tumasend").lower() == "console":
-            resp_data["dev_code"] = otp_result["code"]
-
         return Response(resp_data, status=status.HTTP_200_OK)
 
 
@@ -340,7 +366,15 @@ class PasswordResetRequestView(APIView):
         if not email:
             raise ValidationError({"email": ["Email address is required."]})
 
-        EmailService.send_password_reset_email(email)
+        user = User.objects.filter(email__iexact=str(email).strip()).first()
+        if user:
+            try:
+                EmailOTPService.start_challenge(
+                    user,
+                    EmailOTPChallenge.PURPOSE_PASSWORD_RESET,
+                )
+            except EmailOTPDeliveryError:
+                pass
 
         return Response(
             {
@@ -353,16 +387,46 @@ class PasswordResetRequestView(APIView):
 
 class PasswordResetConfirmView(APIView):
     permission_classes = [permissions.AllowAny]
+    throttle_classes = [ConfigurableScopedRateThrottle]
+    throttle_scope = "auth"
 
     def post(self, request):
-        token = request.data.get("token")
-        uid = request.data.get("uid") or request.data.get("uidb64")
+        email = request.data.get("email")
+        code = request.data.get("code") or request.data.get("otp")
+        legacy_token = request.data.get("token")
+        legacy_uid = request.data.get("uid") or request.data.get("uidb64")
         new_password = request.data.get("new_password") or request.data.get("password")
         password_confirmation = request.data.get("confirm_password") or request.data.get("password_confirmation")
 
+        if legacy_token and not email and not code:
+            if not new_password or not password_confirmation:
+                raise ValidationError({
+                    "new_password": ["New password is required."],
+                    "password_confirmation": ["Password confirmation is required."],
+                })
+            if new_password != password_confirmation:
+                raise ValidationError({
+                    "password_confirmation": ["Passwords do not match."],
+                })
+            user = EmailService.confirm_password_reset(
+                raw_token=legacy_token,
+                new_password=new_password,
+                uid=legacy_uid,
+            )
+            return Response(
+                {
+                    "success": True,
+                    "message": "Password reset successfully. You may now log in with your new password.",
+                    "data": {"user": UserSerializer(user).data},
+                },
+                status=status.HTTP_200_OK,
+            )
+
         errors = {}
-        if not token:
-            errors["token"] = ["Reset token is required."]
+        if not email:
+            errors["email"] = ["Email address is required."]
+        if not code:
+            errors["code"] = ["Verification code is required."]
         if not new_password:
             errors["new_password"] = ["New password is required."]
         if not password_confirmation:
@@ -378,18 +442,100 @@ class PasswordResetConfirmView(APIView):
                 "confirm_password": ["Passwords do not match."],
             })
 
-        try:
-            validate_password(new_password)
-        except DjangoValidationError as exc:
-            raise ValidationError({"new_password": list(exc.messages)})
-
-        user = EmailService.confirm_password_reset(raw_token=token, new_password=new_password, uid=uid)
+        user = EmailOTPService.reset_password(email, code, new_password)
 
         return Response(
             {
                 "success": True,
                 "message": "Password reset successfully. You may now log in with your new password.",
                 "data": {"user": UserSerializer(user).data},
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class PasswordResetVerifyView(APIView):
+    permission_classes = [permissions.AllowAny]
+    throttle_classes = [ConfigurableScopedRateThrottle]
+    throttle_scope = "auth"
+
+    def post(self, request):
+        email = request.data.get("email")
+        code = request.data.get("code") or request.data.get("otp")
+        if not email:
+            raise ValidationError({"email": ["Email address is required."]})
+        if not code:
+            raise ValidationError({"code": ["Verification code is required."]})
+
+        EmailOTPService.verify_password_reset_code(email, code)
+        return Response(
+            {"success": True, "message": "Verification code accepted."},
+            status=status.HTTP_200_OK,
+        )
+
+
+class EmailOTPRequestView(APIView):
+    permission_classes = [permissions.AllowAny]
+    throttle_classes = [ConfigurableScopedRateThrottle]
+    throttle_scope = "auth"
+
+    def post(self, request):
+        recaptcha_token = request.data.get("recaptcha_token")
+        verify_recaptcha(
+            recaptcha_token,
+            expected_action="email_otp",
+            request_ip=get_client_ip(request),
+        )
+
+        email = request.data.get("email")
+        if not email:
+            raise ValidationError({"email": ["Email address is required."]})
+
+        user = User.objects.filter(email__iexact=str(email).strip()).first()
+        if user and not user.first_login_email_verified:
+            try:
+                EmailOTPService.start_challenge(
+                    user,
+                    EmailOTPChallenge.PURPOSE_FIRST_LOGIN,
+                )
+            except EmailOTPDeliveryError:
+                pass
+
+        return Response(
+            {
+                "success": True,
+                "message": "If email verification is required, a code will be sent.",
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class EmailOTPVerifyView(APIView):
+    permission_classes = [permissions.AllowAny]
+    throttle_classes = [ConfigurableScopedRateThrottle]
+    throttle_scope = "auth"
+
+    def post(self, request):
+        email = request.data.get("email")
+        code = request.data.get("code") or request.data.get("otp")
+        if not email:
+            raise ValidationError({"email": ["Email address is required."]})
+        if not code:
+            raise ValidationError({"code": ["Verification code is required."]})
+
+        user = EmailOTPService.verify_first_login(email, code)
+        session, refresh = create_user_session(user, request)
+        return Response(
+            {
+                "success": True,
+                "message": "Email verified and login successful.",
+                "data": {
+                    "user": UserSerializer(user).data,
+                    "tokens": {
+                        "refresh": str(refresh),
+                        "access": str(refresh.access_token),
+                    },
+                },
             },
             status=status.HTTP_200_OK,
         )
@@ -497,6 +643,33 @@ class GoogleAuthView(APIView):
             return Response(
                 {"success": False, "message": "Account is disabled. Please contact support."},
                 status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        if not user.first_login_email_verified:
+            try:
+                EmailOTPService.start_challenge(
+                    user,
+                    EmailOTPChallenge.PURPOSE_FIRST_LOGIN,
+                )
+            except EmailOTPDeliveryError:
+                return Response(
+                    {
+                        "success": False,
+                        "message": "Verification email could not be sent. Please request another code.",
+                    },
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+
+            return Response(
+                {
+                    "success": True,
+                    "message": "Email verification is required before signing in.",
+                    "data": {
+                        "email": user.email,
+                        "verification_required": True,
+                    },
+                },
+                status=status.HTTP_200_OK,
             )
 
         session, refresh = create_user_session(user, request)

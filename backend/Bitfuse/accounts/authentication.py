@@ -40,6 +40,12 @@ class CustomJWTAuthentication(JWTAuthentication):
         validated_token = self.get_validated_token(raw_token)
         user = self.get_user(validated_token)
 
+        if not user.first_login_email_verified:
+            raise AuthenticationFailed(
+                "Email verification is required before signing in.",
+                code="EMAIL_VERIFICATION_REQUIRED",
+            )
+
         session_key = validated_token.get("session_key")
         if session_key:
             session = UserSession.objects.filter(session_key=session_key, is_active=True).first()

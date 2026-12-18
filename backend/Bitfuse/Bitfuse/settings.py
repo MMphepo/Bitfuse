@@ -303,6 +303,11 @@ FRONTEND_URL = config("FRONTEND_URL", default="https://bitfuse.mw")
 EMAIL_VERIFICATION_TOKEN_EXPIRY_MINUTES = config("EMAIL_VERIFICATION_TOKEN_EXPIRY_MINUTES", default=30, cast=int)
 EMAIL_VERIFICATION_RESEND_SECONDS = config("EMAIL_VERIFICATION_RESEND_SECONDS", default=60, cast=int)
 EMAIL_VERIFICATION_MAX_REQUESTS_PER_HOUR = config("EMAIL_VERIFICATION_MAX_REQUESTS_PER_HOUR", default=5, cast=int)
+EMAIL_OTP_EXPIRY_SECONDS = config("EMAIL_OTP_EXPIRY_SECONDS", default=300, cast=int)
+EMAIL_OTP_MAX_ATTEMPTS = config("EMAIL_OTP_MAX_ATTEMPTS", default=5, cast=int)
+EMAIL_OTP_RESEND_COOLDOWN_SECONDS = config("EMAIL_OTP_RESEND_COOLDOWN_SECONDS", default=60, cast=int)
+EMAIL_OTP_MAX_SENDS_PER_HOUR = config("EMAIL_OTP_MAX_SENDS_PER_HOUR", default=5, cast=int)
+EMAIL_OTP_MAX_SENDS_PER_DAY = config("EMAIL_OTP_MAX_SENDS_PER_DAY", default=10, cast=int)
 
 # SMS & OTP Configuration
 SMS_PROVIDER = config("SMS_PROVIDER", default="tumasend")  # Options: tumasend, console, africas_talking, twilio

@@ -1,10 +1,13 @@
+import concurrent.futures
 import threading
 import uuid
+import re
 import requests
 from decimal import Decimal
 from unittest import mock
 from io import StringIO
 from django.conf import settings
+from django.contrib.auth.hashers import check_password
 from django.core import mail
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.contrib.auth import get_user_model
@@ -16,9 +19,16 @@ from rest_framework.test import APIClient
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
 
-from accounts.models import EmailVerificationToken, PasswordResetToken, PhoneOTP, PlatformAccount, Rate, Wallet
+from accounts.models import (
+    EmailOTPChallenge,
+    EmailVerificationToken,
+    PhoneOTP,
+    PlatformAccount,
+    Rate,
+    Wallet,
+)
 from accounts.services import BlnkReferenceError, get_or_create_platform_account, ensure_user_wallets
-from accounts.auth_services import EmailService
+from accounts.auth_services import EmailOTPService, EmailService, OTPService
 from orders.services import complete_buy_order, complete_sell_order
 
 User = get_user_model()
@@ -202,6 +212,7 @@ from django.core.cache import cache
 class AuthRegistrationTests(TestCase):
     def setUp(self):
         cache.clear()
+        mail.outbox = []
         self.client = APIClient()
 
     def test_valid_registration(self):
@@ -217,7 +228,8 @@ class AuthRegistrationTests(TestCase):
         resp = self.client.post("/api/v1/auth/register/", data, format="json")
         self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
         self.assertTrue(resp.data["success"])
-        self.assertIn("tokens", resp.data["data"])
+        self.assertTrue(resp.data["data"]["verification_required"])
+        self.assertNotIn("tokens", resp.data["data"])
 
         user = User.objects.get(email="chifundo@example.com")
         self.assertEqual(user.first_name, "Chifundo")
@@ -226,6 +238,19 @@ class AuthRegistrationTests(TestCase):
         self.assertFalse(user.email_verified)
         self.assertFalse(user.phone_verified)
         self.assertTrue(user.check_password("StrongPassword123!"))
+        self.assertFalse(user.first_login_email_verified)
+        self.assertFalse(UserSession.objects.filter(user=user).exists())
+        challenge = EmailOTPChallenge.objects.get(
+            user=user,
+            purpose=EmailOTPChallenge.PURPOSE_FIRST_LOGIN,
+        )
+        self.assertNotIn(self._email_code(), challenge.otp_hash)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def _email_code(self):
+        match = re.search(r"code is (\d{6})", mail.outbox[-1].body)
+        self.assertIsNotNone(match)
+        return match.group(1)
 
     def test_missing_first_name(self):
         data = {
@@ -303,6 +328,7 @@ class AuthLoginAndJWTTests(TestCase):
             first_name="Test",
             last_name="User",
             password="ValidPassword123!",
+            first_login_email_verified=True,
         )
 
     def test_login_success(self):
@@ -419,12 +445,22 @@ class AuthVerificationTests(TestCase):
 
     def test_otp_verification_flow(self):
         self.client.force_authenticate(user=self.user)
-        req_resp = self.client.post("/api/v1/auth/otp/request/", {"phone_number": "0999111000"}, format="json")
+        with mock.patch("accounts.auth_services.secrets.SystemRandom") as random_source:
+            random_source.return_value.randint.return_value = 123456
+            req_resp = self.client.post(
+                "/api/v1/auth/otp/request/",
+                {"phone_number": "0999111000"},
+                format="json",
+            )
         self.assertEqual(req_resp.status_code, status.HTTP_200_OK)
-        dev_code = req_resp.data.get("dev_code")
+        self.assertNotIn("dev_code", req_resp.data)
 
         # Verify correct OTP
-        ver_resp = self.client.post("/api/v1/auth/otp/verify/", {"phone_number": "0999111000", "code": dev_code}, format="json")
+        ver_resp = self.client.post(
+            "/api/v1/auth/otp/verify/",
+            {"phone_number": "0999111000", "code": "123456"},
+            format="json",
+        )
         self.assertEqual(ver_resp.status_code, status.HTTP_200_OK)
 
         self.user.refresh_from_db()
@@ -464,8 +500,14 @@ class AuthVerificationTests(TestCase):
 
     def test_otp_attempt_limits_and_expiry(self):
         self.client.force_authenticate(user=self.user)
-        req_resp = self.client.post("/api/v1/auth/otp/request/", {"phone_number": "0881234567"}, format="json")
-        dev_code = req_resp.data.get("dev_code")
+        with mock.patch("accounts.auth_services.secrets.SystemRandom") as random_source:
+            random_source.return_value.randint.return_value = 123456
+            req_resp = self.client.post(
+                "/api/v1/auth/otp/request/",
+                {"phone_number": "0881234567"},
+                format="json",
+            )
+        self.assertNotIn("dev_code", req_resp.data)
 
         # 4 wrong attempts
         for _ in range(4):
@@ -478,7 +520,11 @@ class AuthVerificationTests(TestCase):
         self.assertIn("Maximum verification attempts exceeded", str(fifth_resp.data))
 
         # Even correct code is rejected after max attempts
-        ver_resp = self.client.post("/api/v1/auth/otp/verify/", {"phone_number": "0881234567", "code": dev_code}, format="json")
+        ver_resp = self.client.post(
+            "/api/v1/auth/otp/verify/",
+            {"phone_number": "0881234567", "code": "123456"},
+            format="json",
+        )
         self.assertEqual(ver_resp.status_code, status.HTTP_400_BAD_REQUEST)
 
 
@@ -496,63 +542,164 @@ class PasswordResetTests(TestCase):
             last_name="User",
         )
 
-    def test_password_reset_flow(self):
-        raw_token = EmailService.send_password_reset_email("reset@example.com")
-        self.assertNotEqual(raw_token, "reset_sent")
+    def request_code(self, email="reset@example.com"):
+        response = self.client.post(
+            "/api/v1/auth/password-reset/",
+            {"email": email, "recaptcha_token": "test-token"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return response
 
-        confirm_resp = self.client.post(
+    def latest_code(self):
+        match = re.search(r"code is (\d{6})", mail.outbox[-1].body)
+        self.assertIsNotNone(match)
+        return match.group(1)
+
+    def confirm(self, code, password="NewStrongPassword123!"):
+        return self.client.post(
             "/api/v1/auth/password-reset/confirm/",
             {
-                "token": raw_token,
-                "new_password": "NewStrongPassword123!",
-                "password_confirmation": "NewStrongPassword123!",
+                "email": self.user.email,
+                "code": code,
+                "new_password": password,
+                "password_confirmation": password,
             },
             format="json",
         )
-        self.assertEqual(confirm_resp.status_code, status.HTTP_200_OK)
-        self.assertTrue(confirm_resp.data["success"])
 
+    def test_password_reset_otp_sent_and_stored_hashed(self):
+        response = self.request_code()
+        self.assertIn("password reset instructions have been sent", response.data["message"])
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["reset@example.com"])
+        code = self.latest_code()
+        challenge = EmailOTPChallenge.objects.get(
+            user=self.user,
+            purpose=EmailOTPChallenge.PURPOSE_PASSWORD_RESET,
+        )
+        self.assertNotEqual(challenge.otp_hash, code)
+        self.assertTrue(check_password(code, challenge.otp_hash))
+        self.assertNotIn(code, str(response.data))
+
+    def test_password_reset_verify_then_confirm_and_revoke_sessions(self):
+        session = UserSession.objects.create(
+            user=self.user,
+            session_key=uuid.uuid4(),
+            current_jti="reset-session-jti",
+        )
+        self.request_code()
+        code = self.latest_code()
+
+        verify_response = self.client.post(
+            "/api/v1/auth/password-reset/verify/",
+            {"email": self.user.email, "code": code},
+            format="json",
+        )
+        self.assertEqual(verify_response.status_code, status.HTTP_200_OK)
+
+        confirm_response = self.confirm(code)
+        self.assertEqual(confirm_response.status_code, status.HTTP_200_OK)
         self.user.refresh_from_db()
         self.assertTrue(self.user.check_password("NewStrongPassword123!"))
-
-    def test_password_reset_email_content_and_url_formatting(self):
-        with override_settings(FRONTEND_URL="https://app.example.test/"):
-            req_resp = self.client.post(
-                "/api/v1/auth/password-reset/",
-                {"email": "reset@example.com", "recaptcha_token": "test-token"},
-                format="json",
-            )
-        self.assertEqual(req_resp.status_code, status.HTTP_200_OK)
-        self.assertEqual(len(mail.outbox), 1)
-
-        sent_email = mail.outbox[0]
-        self.assertEqual(sent_email.subject, "Reset Your BitFuse Password")
-        self.assertEqual(sent_email.to, ["reset@example.com"])
-
-        uidb64 = urlsafe_base64_encode(force_bytes(self.user.id))
-        expected_url_prefix = f"https://app.example.test/reset-password?uid={uidb64}&token="
-        self.assertIn(expected_url_prefix, sent_email.body)
-        self.assertEqual(len(sent_email.alternatives), 1)
-        html_content, mimetype = sent_email.alternatives[0]
-        self.assertEqual(mimetype, "text/html")
-        self.assertIn("Choose a new password", html_content)
-        self.assertIn("Reset password", html_content)
-        self.assertIn(f"uid={uidb64}", html_content)
-        self.assertIn("token=", html_content)
-        self.assertIn("valid for 1 hour", sent_email.body)
-        self.assertIn("Never share this password reset link", html_content)
+        session.refresh_from_db()
+        self.assertFalse(session.is_active)
+        self.assertIsNotNone(session.revoked_at)
+        self.assertFalse(self.user.first_login_email_verified)
+        self.assertFalse(UserSession.objects.filter(user=self.user, is_active=True).exists())
 
     def test_unknown_email_generic_response(self):
-        req_resp = self.client.post("/api/v1/auth/password-reset/", {"email": "unknown@example.com", "recaptcha_token": "test-token"}, format="json")
-        self.assertEqual(req_resp.status_code, status.HTTP_200_OK)
-        self.assertIn("password reset instructions have been sent", req_resp.data["message"])
-        self.assertEqual(len(mail.outbox), 0)
+        existing = self.request_code()
+        unknown = self.request_code("unknown@example.com")
+        self.assertEqual(existing.data, unknown.data)
+        self.assertEqual(len(mail.outbox), 1)
 
-    def test_password_reset_confirm_with_uid_and_confirm_password(self):
-        raw_token = EmailService.send_password_reset_email("reset@example.com")
+    def test_password_reset_code_expiry_attempts_and_reuse(self):
+        self.request_code()
+        code = self.latest_code()
+        challenge = EmailOTPChallenge.objects.get(
+            user=self.user,
+            purpose=EmailOTPChallenge.PURPOSE_PASSWORD_RESET,
+        )
+        EmailOTPChallenge.objects.filter(pk=challenge.pk).update(
+            expires_at=timezone.now() - timedelta(seconds=1)
+        )
+        self.assertEqual(self.confirm(code).status_code, status.HTTP_400_BAD_REQUEST)
+
+        with override_settings(EMAIL_OTP_RESEND_COOLDOWN_SECONDS=0):
+            self.request_code()
+        code = self.latest_code()
+        for _ in range(5):
+            invalid = self.confirm("000000")
+            self.assertEqual(invalid.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self.confirm(code).status_code, status.HTTP_400_BAD_REQUEST)
+
+        with override_settings(EMAIL_OTP_RESEND_COOLDOWN_SECONDS=0):
+            self.request_code()
+        code = self.latest_code()
+        self.assertEqual(self.confirm(code).status_code, status.HTTP_200_OK)
+        self.assertEqual(self.confirm(code, "AnotherNewPassword123!").status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_password_reset_password_mismatch_and_weak_password(self):
+        self.request_code()
+        code = self.latest_code()
+
+        resp_mismatch = self.client.post(
+            "/api/v1/auth/password-reset/confirm/",
+            {
+                "email": self.user.email,
+                "code": code,
+                "new_password": "NewStrongPassword123!",
+                "confirm_password": "MismatchedPassword123!",
+            },
+            format="json",
+        )
+        self.assertEqual(resp_mismatch.status_code, status.HTTP_400_BAD_REQUEST)
+
+        resp_weak = self.client.post(
+            "/api/v1/auth/password-reset/confirm/",
+            {
+                "email": self.user.email,
+                "code": code,
+                "new_password": "123",
+                "confirm_password": "123",
+            },
+            format="json",
+        )
+        self.assertEqual(resp_weak.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_first_login_code_cannot_reset_password_and_reset_code_cannot_verify_login(self):
+        first_login = EmailOTPService.start_challenge(
+            self.user,
+            EmailOTPChallenge.PURPOSE_FIRST_LOGIN,
+        )
+        first_login_code = self.latest_code()
+        self.request_code()
+        reset_code = self.latest_code()
+
+        invalid_reset = self.confirm(first_login_code)
+        invalid_login = self.client.post(
+            "/api/v1/auth/email-otp/verify/",
+            {"email": self.user.email, "code": reset_code},
+            format="json",
+        )
+        self.assertEqual(invalid_reset.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(invalid_login.status_code, status.HTTP_400_BAD_REQUEST)
+
+        valid_reset = self.confirm(reset_code)
+        self.assertEqual(valid_reset.status_code, status.HTTP_200_OK)
+        self.assertTrue(first_login["sent"])
+
+    def test_reset_request_resend_cooldown(self):
+        self.request_code()
+        count = len(mail.outbox)
+        self.request_code()
+        self.assertEqual(len(mail.outbox), count)
+
+    def test_legacy_password_reset_link_remains_compatible(self):
+        raw_token = EmailService.send_password_reset_email(self.user.email)
         uidb64 = urlsafe_base64_encode(force_bytes(self.user.id))
-
-        confirm_resp = self.client.post(
+        response = self.client.post(
             "/api/v1/auth/password-reset/confirm/",
             {
                 "uid": uidb64,
@@ -562,142 +709,275 @@ class PasswordResetTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(confirm_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+
+class FirstLoginEmailOTPTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        mail.outbox = []
+        self.client = APIClient()
+        self.user = User.objects.create_user(
+            username="firstlogin",
+            email="firstlogin@example.com",
+            password="ValidPassword123!",
+        )
+
+    def code(self):
+        match = re.search(r"code is (\d{6})", mail.outbox[-1].body)
+        self.assertIsNotNone(match)
+        return match.group(1)
+
+    def test_password_login_requires_otp_and_verification_creates_session(self):
+        response = self.client.post(
+            "/api/v1/auth/login/",
+            {"email": self.user.email, "password": "ValidPassword123!", "recaptcha_token": "test-token"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(response.data["data"]["verification_required"])
+        self.assertNotIn("tokens", response.data["data"])
+        self.assertFalse(UserSession.objects.filter(user=self.user).exists())
+        self.assertEqual(len(mail.outbox), 1)
+
+        code = self.code()
+        challenge = EmailOTPChallenge.objects.get(user=self.user)
+        self.assertNotEqual(challenge.otp_hash, code)
+        self.assertTrue(check_password(code, challenge.otp_hash))
+
+        verified = self.client.post(
+            "/api/v1/auth/email-otp/verify/",
+            {"email": self.user.email, "code": code},
+            format="json",
+        )
+        self.assertEqual(verified.status_code, status.HTTP_200_OK)
+        self.assertIn("access", verified.data["data"]["tokens"])
+        self.assertIn("refresh", verified.data["data"]["tokens"])
         self.user.refresh_from_db()
-        self.assertTrue(self.user.check_password("NewStrongPassword123!"))
-
-    def test_password_reset_invalid_or_expired_token(self):
-        # Invalid token
-        resp_invalid = self.client.post(
-            "/api/v1/auth/password-reset/confirm/",
-            {
-                "token": "invalid_token_string",
-                "new_password": "NewStrongPassword123!",
-                "confirm_password": "NewStrongPassword123!",
-            },
+        self.assertTrue(self.user.first_login_email_verified)
+        self.assertTrue(self.user.email_verified)
+        self.assertEqual(UserSession.objects.filter(user=self.user, is_active=True).count(), 1)
+        reused = self.client.post(
+            "/api/v1/auth/email-otp/verify/",
+            {"email": self.user.email, "code": code},
             format="json",
         )
-        self.assertEqual(resp_invalid.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(reused.status_code, status.HTTP_400_BAD_REQUEST)
 
-        # Expired token
-        raw_token = EmailService.send_password_reset_email("reset@example.com")
-        token_hash = EmailService._hash_token(raw_token)
-        PasswordResetToken.objects.filter(token_hash=token_hash).update(
-            expires_at=timezone.now() - timedelta(minutes=5)
-        )
-
-        resp_expired = self.client.post(
-            "/api/v1/auth/password-reset/confirm/",
-            {
-                "token": raw_token,
-                "new_password": "NewStrongPassword123!",
-                "confirm_password": "NewStrongPassword123!",
-            },
+    def test_subsequent_login_does_not_send_another_code(self):
+        self.user.first_login_email_verified = True
+        self.user.save(update_fields=["first_login_email_verified"])
+        response = self.client.post(
+            "/api/v1/auth/login/",
+            {"email": self.user.email, "password": "ValidPassword123!", "recaptcha_token": "test-token"},
             format="json",
         )
-        self.assertEqual(resp_expired.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("access", response.data["data"]["tokens"])
+        self.assertEqual(len(mail.outbox), 0)
 
-    def test_password_reset_token_reuse_rejected(self):
-        raw_token = EmailService.send_password_reset_email("reset@example.com")
-
-        # First use succeeds
-        resp1 = self.client.post(
-            "/api/v1/auth/password-reset/confirm/",
-            {
-                "token": raw_token,
-                "new_password": "NewStrongPassword123!",
-                "confirm_password": "NewStrongPassword123!",
-            },
+    def test_google_login_requires_otp_before_tokens(self):
+        response = self.client.post(
+            "/api/v1/auth/google/",
+            {"credential": "mock-google-token-new"},
             format="json",
         )
-        self.assertEqual(resp1.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(response.data["data"]["verification_required"])
+        self.assertNotIn("tokens", response.data["data"])
+        user = User.objects.get(email="googleuser@example.com")
+        self.assertFalse(user.first_login_email_verified)
+        self.assertFalse(UserSession.objects.filter(user=user).exists())
 
-        # Second use is rejected
-        resp2 = self.client.post(
-            "/api/v1/auth/password-reset/confirm/",
-            {
-                "token": raw_token,
-                "new_password": "AnotherNewPassword123!",
-                "confirm_password": "AnotherNewPassword123!",
-            },
+    def test_invalid_code_attempt_limit_and_expiry(self):
+        EmailOTPService.start_challenge(
+            self.user,
+            EmailOTPChallenge.PURPOSE_FIRST_LOGIN,
+        )
+        code = self.code()
+        for _ in range(5):
+            response = self.client.post(
+                "/api/v1/auth/email-otp/verify/",
+                {"email": self.user.email, "code": "000000"},
+                format="json",
+            )
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        blocked = self.client.post(
+            "/api/v1/auth/email-otp/verify/",
+            {"email": self.user.email, "code": code},
             format="json",
         )
-        self.assertEqual(resp2.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(blocked.status_code, status.HTTP_400_BAD_REQUEST)
 
-    def test_password_reset_password_mismatch_and_weak_password(self):
-        raw_token = EmailService.send_password_reset_email("reset@example.com")
-
-        # Mismatch
-        resp_mismatch = self.client.post(
-            "/api/v1/auth/password-reset/confirm/",
-            {
-                "token": raw_token,
-                "new_password": "NewStrongPassword123!",
-                "confirm_password": "MismatchedPassword123!",
-            },
+        with override_settings(EMAIL_OTP_RESEND_COOLDOWN_SECONDS=0):
+            EmailOTPService.start_challenge(
+                self.user,
+                EmailOTPChallenge.PURPOSE_FIRST_LOGIN,
+            )
+        challenge = EmailOTPChallenge.objects.filter(user=self.user).order_by("-created_at").first()
+        EmailOTPChallenge.objects.filter(pk=challenge.pk).update(
+            expires_at=timezone.now() - timedelta(seconds=1)
+        )
+        expired = self.client.post(
+            "/api/v1/auth/email-otp/verify/",
+            {"email": self.user.email, "code": self.code()},
             format="json",
         )
-        self.assertEqual(resp_mismatch.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(expired.status_code, status.HTTP_400_BAD_REQUEST)
 
-        # Weak password
-        resp_weak = self.client.post(
-            "/api/v1/auth/password-reset/confirm/",
-            {
-                "token": raw_token,
-                "new_password": "123",
-                "confirm_password": "123",
-            },
+    def test_resend_cooldown_and_generic_request_response(self):
+        request = self.client.post(
+            "/api/v1/auth/email-otp/request/",
+            {"email": self.user.email},
             format="json",
         )
-        self.assertEqual(resp_weak.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(request.status_code, status.HTTP_200_OK)
+        unknown = self.client.post(
+            "/api/v1/auth/email-otp/request/",
+            {"email": "unknown@example.com"},
+            format="json",
+        )
+        self.assertEqual(request.data, unknown.data)
+        self.assertEqual(len(mail.outbox), 1)
 
-    def test_password_reset_revokes_active_user_sessions(self):
-        # Create active session for user
+        self.client.post(
+            "/api/v1/auth/email-otp/request/",
+            {"email": self.user.email},
+            format="json",
+        )
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_hourly_send_limit(self):
+        with override_settings(
+            EMAIL_OTP_RESEND_COOLDOWN_SECONDS=0,
+            EMAIL_OTP_MAX_SENDS_PER_HOUR=1,
+        ):
+            first = EmailOTPService.start_challenge(
+                self.user,
+                EmailOTPChallenge.PURPOSE_FIRST_LOGIN,
+            )
+            second = EmailOTPService.start_challenge(
+                self.user,
+                EmailOTPChallenge.PURPOSE_FIRST_LOGIN,
+            )
+
+        self.assertTrue(first["sent"])
+        self.assertFalse(second["sent"])
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_old_tokens_cannot_bypass_first_login_verification(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        refresh = RefreshToken.for_user(self.user)
         session = UserSession.objects.create(
             user=self.user,
-            session_key=uuid.uuid4(),
-            current_jti="test_jti_123",
-            is_active=True,
+            current_jti=refresh["jti"],
         )
-        self.assertTrue(session.is_active)
+        refresh["session_key"] = str(session.session_key)
+        access = refresh.access_token
+        access["session_key"] = str(session.session_key)
 
-        raw_token = EmailService.send_password_reset_email("reset@example.com")
-        confirm_resp = self.client.post(
-            "/api/v1/auth/password-reset/confirm/",
-            {
-                "token": raw_token,
-                "new_password": "NewStrongPassword123!",
-                "confirm_password": "NewStrongPassword123!",
-            },
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {access}")
+        protected = self.client.get("/api/v1/auth/me/")
+        self.assertEqual(protected.status_code, status.HTTP_401_UNAUTHORIZED)
+        refresh_response = APIClient().post(
+            "/api/v1/auth/login/refresh/",
+            {"refresh": str(refresh)},
             format="json",
         )
-        self.assertEqual(confirm_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(refresh_response.status_code, status.HTTP_401_UNAUTHORIZED)
 
-        session.refresh_from_db()
-        self.assertFalse(session.is_active)
-        self.assertIsNotNone(session.revoked_at)
+    def test_delivery_failure_rolls_back_email_challenge(self):
+        with mock.patch("accounts.auth_services.send_mail", side_effect=RuntimeError("mail unavailable")):
+            response = self.client.post(
+                "/api/v1/auth/login/",
+                {"email": self.user.email, "password": "ValidPassword123!", "recaptcha_token": "test-token"},
+                format="json",
+            )
+        self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        self.assertFalse(EmailOTPChallenge.objects.filter(user=self.user).exists())
+        self.assertFalse(UserSession.objects.filter(user=self.user).exists())
+
+    def test_phone_and_email_challenges_are_separate(self):
+        with mock.patch("accounts.auth_services.secrets.randbelow", return_value=12345):
+            EmailOTPService.start_challenge(
+                self.user,
+                EmailOTPChallenge.PURPOSE_FIRST_LOGIN,
+            )
+        email_code = self.code()
+        with mock.patch("accounts.auth_services.secrets.SystemRandom") as random_source, \
+                mock.patch("accounts.auth_services.logger.info") as logged_info, \
+                mock.patch("builtins.print") as printed:
+            random_source.return_value.randint.return_value = 123456
+            OTPService.generate_otp("+265999111222", user=self.user)
+            self.assertNotIn("123456", str(logged_info.call_args_list))
+            printed.assert_not_called()
+
+        with self.assertRaises(ValidationError):
+            OTPService.verify_otp(
+                phone_number="+265999111222",
+                code=email_code,
+                user=self.user,
+            )
+        with self.assertRaises(ValidationError):
+            EmailOTPService.verify_first_login(self.user.email, "123456")
+
+
+class ConcurrentEmailOTPVerificationTests(TransactionTestCase):
+    def setUp(self):
+        mail.outbox = []
+        self.user = User.objects.create_user(
+            username="concurrentotp",
+            email="concurrent@example.com",
+            password="ValidPassword123!",
+        )
+        EmailOTPService.start_challenge(
+            self.user,
+            EmailOTPChallenge.PURPOSE_FIRST_LOGIN,
+        )
+        self.code = re.search(r"code is (\d{6})", mail.outbox[-1].body).group(1)
+
+    def test_only_one_concurrent_attempt_can_consume_challenge(self):
+        from django.db import close_old_connections
+        from django.db.utils import OperationalError
+
+        barrier = threading.Barrier(2)
+
+        def verify():
+            close_old_connections()
+            barrier.wait()
+            try:
+                EmailOTPService.verify_first_login(self.user.email, self.code)
+                return True
+            except (ValidationError, OperationalError):
+                return False
+            finally:
+                close_old_connections()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            outcomes = list(executor.map(lambda _: verify(), range(2)))
+
+        self.assertEqual(sum(outcomes), 1)
 
 
 class GoogleAuthTests(TestCase):
     def setUp(self):
         cache.clear()
+        mail.outbox = []
         self.client = APIClient()
 
     def test_google_auth_new_user_with_credential(self):
         resp = self.client.post("/api/v1/auth/google/", {"credential": "mock-google-token-new"}, format="json")
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertTrue(resp.data["success"])
-        self.assertIn("tokens", resp.data["data"])
-        self.assertIn("access", resp.data["data"]["tokens"])
-        self.assertIn("refresh", resp.data["data"]["tokens"])
+        self.assertTrue(resp.data["data"]["verification_required"])
+        self.assertNotIn("tokens", resp.data["data"])
 
-        user_data = resp.data["data"]["user"]
-        self.assertEqual(user_data["email"], "googleuser@example.com")
-        self.assertEqual(user_data["verification_status"], "unverified")
-        self.assertTrue(user_data["email_verified"])
+        self.assertEqual(resp.data["data"]["email"], "googleuser@example.com")
 
         created_user = User.objects.get(email="googleuser@example.com")
         self.assertEqual(created_user.google_id, "google-uid-12345")
+        self.assertTrue(created_user.email_verified)
+        self.assertFalse(created_user.first_login_email_verified)
         self.assertFalse(created_user.is_trading_eligible)
 
     def test_google_auth_account_linking_verified_email(self):
@@ -765,7 +1045,14 @@ class GoogleAuthTests(TestCase):
 
     def test_google_auth_does_not_bypass_kyc_or_trading_restrictions(self):
         resp = self.client.post("/api/v1/auth/google/", {"credential": "mock-google-token-new"}, format="json")
-        access_token = resp.data["data"]["tokens"]["access"]
+        code = re.search(r"code is (\d{6})", mail.outbox[-1].body).group(1)
+        verified = self.client.post(
+            "/api/v1/auth/email-otp/verify/",
+            {"email": "googleuser@example.com", "code": code},
+            format="json",
+        )
+        self.assertEqual(verified.status_code, status.HTTP_200_OK)
+        access_token = verified.data["data"]["tokens"]["access"]
 
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token}")
         send_resp = self.client.post(
@@ -841,6 +1128,7 @@ class SessionAndInactivityTests(TestCase):
             email="session@example.com",
             phone_number="+265999777666",
             password="ValidPassword123!",
+            first_login_email_verified=True,
         )
 
     def test_login_creates_usersession(self):

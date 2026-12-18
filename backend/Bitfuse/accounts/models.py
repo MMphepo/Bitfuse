@@ -14,6 +14,7 @@ class User(AbstractUser):
     profile_picture = models.URLField(blank=True, null=True)
 
     email_verified = models.BooleanField(default=False)
+    first_login_email_verified = models.BooleanField(default=False)
     phone_verified = models.BooleanField(default=False)
     phone_verified_at = models.DateTimeField(null=True, blank=True)
 
@@ -248,6 +249,41 @@ class PhoneOTP(models.Model):
 
     def __str__(self):
         return f"OTP for {self.phone_number} (status={self.status})"
+
+
+class EmailOTPChallenge(models.Model):
+    PURPOSE_FIRST_LOGIN = "first_login"
+    PURPOSE_PASSWORD_RESET = "password_reset"
+    PURPOSE_CHOICES = [
+        (PURPOSE_FIRST_LOGIN, "First login"),
+        (PURPOSE_PASSWORD_RESET, "Password reset"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="email_otp_challenges")
+    purpose = models.CharField(max_length=30, choices=PURPOSE_CHOICES)
+    otp_hash = models.CharField(max_length=128)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    last_sent_at = models.DateTimeField(default=timezone.now)
+    expires_at = models.DateTimeField()
+    used = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "purpose"],
+                condition=models.Q(used=False),
+                name="emailotp_active_u_p_uniq",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["user", "purpose", "created_at"]),
+        ]
+
+    def __str__(self):
+        return f"Email OTP challenge {self.pk} ({self.purpose})"
 
 
 class UserSession(models.Model):

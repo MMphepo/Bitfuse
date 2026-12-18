@@ -5,19 +5,28 @@ import re
 import secrets
 from datetime import timedelta
 from decimal import Decimal
-from urllib.parse import urlencode
 
 import requests
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.contrib.auth.hashers import check_password, make_password
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.mail import send_mail
+from django.db import transaction
 from django.template.loader import render_to_string
 from django.utils import timezone
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from rest_framework.exceptions import ValidationError
 
-from .models import EmailVerificationToken, PasswordResetToken, PhoneOTP, UserSession
+from .models import (
+    EmailOTPChallenge,
+    EmailVerificationToken,
+    PasswordResetToken,
+    PhoneOTP,
+    UserSession,
+)
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
@@ -80,8 +89,7 @@ class SMSService:
             import uuid
             batch_id = f"dev-batch-{uuid.uuid4()}"
             masked_phone = f"{normalized_phone[:6]}***{normalized_phone[-3:]}"
-            logger.info("[SMS CONSOLE] To: %s | Batch ID: %s | Message: %s", masked_phone, batch_id, message)
-            print(f"[SMS CONSOLE] To: {masked_phone} | Batch ID: {batch_id} | Message: {message}")
+            logger.info("[SMS CONSOLE] To: %s | Batch ID: %s", masked_phone, batch_id)
             return True, batch_id
 
         if provider == "tumasend":
@@ -433,98 +441,256 @@ class EmailService:
             return user
 
     @classmethod
-    def send_password_reset_email(cls, email: str) -> str:
-        if not email or not str(email).strip():
+    def send_password_reset_email(cls, email):
+        """Compatibility helper for existing callers; API requests now send OTP."""
+        user = User.objects.filter(email__iexact=str(email).strip()).first()
+        if not user:
             return "reset_sent"
 
-        try:
-            user = User.objects.get(email__iexact=email.strip())
-        except User.DoesNotExist:
-            return "reset_sent"
-
-        # Invalidate previous unused tokens
         PasswordResetToken.objects.filter(user=user, used=False).update(used=True)
-
         raw_token = secrets.token_urlsafe(32)
-        token_hash = cls._hash_token(raw_token)
         expires_at = timezone.now() + timedelta(hours=1)
-
         PasswordResetToken.objects.create(
             user=user,
-            token_hash=token_hash,
+            token_hash=cls._hash_token(raw_token),
             expires_at=expires_at,
         )
 
         uidb64 = urlsafe_base64_encode(force_bytes(user.id))
         frontend_url = getattr(settings, "FRONTEND_URL", "https://bitfuse.mw").rstrip("/")
-        reset_url = f"{frontend_url}/reset-password?{urlencode({'uid': uidb64, 'token': raw_token})}"
-        context = {
-            "name": user.first_name or user.username,
-            "reset_url": reset_url,
-            "current_year": timezone.now().year,
-        }
-
-        subject = "Reset Your BitFuse Password"
-        html_message = render_to_string("emails/password_reset.html", context)
-        plain_message = render_to_string("emails/password_reset.txt", context)
-
-        sent_count = send_mail(
-            subject=subject,
-            message=plain_message,
-            html_message=html_message,
+        reset_url = f"{frontend_url}/reset-password?uid={uidb64}&token={raw_token}"
+        send_mail(
+            subject="Reset Your BitFuse Password",
+            message=f"Use this password reset link: {reset_url}",
+            html_message=None,
             from_email=settings.DEFAULT_FROM_EMAIL,
             recipient_list=[user.email],
             fail_silently=False,
         )
-        logger.info(
-            "[EMAIL_SENT] Password reset email sent to %s (sent_count=%s, backend=%s)",
-            user.email,
-            sent_count,
-            settings.EMAIL_BACKEND,
-        )
         return raw_token
 
     @classmethod
-    def confirm_password_reset(cls, raw_token: str, new_password: str, uid: str = None) -> User:
+    def confirm_password_reset(cls, raw_token, new_password, uid=None):
+        """Compatibility confirmation for password-reset links issued before OTP migration."""
         if not raw_token or not str(raw_token).strip():
             raise ValidationError({"token": ["Invalid or expired password reset token."]})
 
-        token_hash = cls._hash_token(raw_token.strip())
-        now = timezone.now()
+        try:
+            validate_password(new_password)
+        except DjangoValidationError as exc:
+            raise ValidationError({"new_password": list(exc.messages)})
 
         decoded_user_id = None
-        if uid and str(uid).strip():
+        if uid:
             try:
-                decoded_user_id = force_str(urlsafe_base64_decode(str(uid).strip()))
+                decoded_user_id = force_str(urlsafe_base64_decode(str(uid)))
             except Exception:
                 raise ValidationError({"token": ["Invalid user identifier or reset link."]})
 
-        reset_token = PasswordResetToken.objects.filter(
-            token_hash=token_hash,
-            used=False,
-            expires_at__gt=now,
-        ).first()
+        now = timezone.now()
+        token_hash = cls._hash_token(str(raw_token).strip())
+        with transaction.atomic():
+            reset_token = PasswordResetToken.objects.select_for_update().filter(
+                token_hash=token_hash,
+                used=False,
+            ).first()
+            if not reset_token or reset_token.expires_at <= now:
+                raise ValidationError({"token": ["Invalid or expired password reset token."]})
+            if decoded_user_id and str(reset_token.user.id) != str(decoded_user_id):
+                raise ValidationError({"token": ["Invalid user identifier or reset link."]})
 
-        if not reset_token:
-            raise ValidationError({"token": ["Invalid or expired password reset token."]})
+            reset_token.used = True
+            reset_token.save(update_fields=["used"])
+            reset_token.user.set_password(new_password)
+            reset_token.user.save(update_fields=["password"])
+            UserSession.objects.filter(user=reset_token.user, is_active=True).update(
+                is_active=False,
+                revoked_at=now,
+            )
+            return reset_token.user
 
-        if decoded_user_id and str(reset_token.user.id) != str(decoded_user_id):
-            raise ValidationError({"token": ["Invalid user identifier or reset link."]})
+class EmailOTPDeliveryError(Exception):
+    """Raised when an email OTP could not be delivered."""
 
-        reset_token.used = True
-        reset_token.save(update_fields=["used"])
 
-        user = reset_token.user
-        user.set_password(new_password)
-        user.save()
+class EmailOTPService:
+    INVALID_CODE_MESSAGE = "Invalid or expired verification code."
 
-        # Revoke all active sessions for security after password reset
-        UserSession.objects.filter(user=user, is_active=True).update(
-            is_active=False,
-            revoked_at=now,
+    @staticmethod
+    def _hash_otp(code):
+        return make_password(code)
+
+    @classmethod
+    def start_challenge(cls, user, purpose):
+        if purpose not in {EmailOTPChallenge.PURPOSE_FIRST_LOGIN, EmailOTPChallenge.PURPOSE_PASSWORD_RESET}:
+            raise ValueError("Unsupported email OTP purpose.")
+
+        now = timezone.now()
+        cooldown = getattr(settings, "EMAIL_OTP_RESEND_COOLDOWN_SECONDS", 60)
+        max_hourly_sends = getattr(settings, "EMAIL_OTP_MAX_SENDS_PER_HOUR", 5)
+        max_daily_sends = getattr(settings, "EMAIL_OTP_MAX_SENDS_PER_DAY", 10)
+
+        with transaction.atomic():
+            locked_user = User.objects.select_for_update().get(pk=user.pk)
+            latest = EmailOTPChallenge.objects.filter(
+                user=locked_user,
+                purpose=purpose,
+            ).order_by("-created_at").first()
+            if latest:
+                seconds_since_send = (now - latest.last_sent_at).total_seconds()
+                if seconds_since_send < cooldown:
+                    return {
+                        "sent": False,
+                        "resend_after": max(1, int(cooldown - seconds_since_send)),
+                    }
+
+            hourly_count = EmailOTPChallenge.objects.filter(
+                user=locked_user,
+                purpose=purpose,
+                created_at__gte=now - timedelta(hours=1),
+            ).count()
+            daily_count = EmailOTPChallenge.objects.filter(
+                user=locked_user,
+                purpose=purpose,
+                created_at__gte=now - timedelta(days=1),
+            ).count()
+            if hourly_count >= max_hourly_sends or daily_count >= max_daily_sends:
+                return {"sent": False, "resend_after": cooldown}
+
+            code = f"{secrets.randbelow(900000) + 100000:06d}"
+            expires_in = getattr(settings, "EMAIL_OTP_EXPIRY_SECONDS", 300)
+            EmailOTPChallenge.objects.filter(
+                user=locked_user,
+                purpose=purpose,
+                used=False,
+            ).update(used=True)
+            EmailOTPChallenge.objects.create(
+                user=locked_user,
+                purpose=purpose,
+                otp_hash=cls._hash_otp(code),
+                expires_at=now + timedelta(seconds=expires_in),
+                last_sent_at=now,
+            )
+
+            purpose_label = (
+                "first-login verification"
+                if purpose == EmailOTPChallenge.PURPOSE_FIRST_LOGIN
+                else "password reset"
+            )
+            try:
+                sent_count = send_mail(
+                    subject=f"Your Bitfuse {purpose_label} code",
+                    message=(
+                        f"Your Bitfuse {purpose_label} code is {code}. "
+                        f"It expires in {max(1, expires_in // 60)} minutes."
+                    ),
+                    from_email=settings.DEFAULT_FROM_EMAIL,
+                    recipient_list=[locked_user.email],
+                    fail_silently=False,
+                )
+                if sent_count != 1:
+                    raise EmailOTPDeliveryError("Email delivery did not accept the OTP message.")
+            except Exception as exc:
+                raise EmailOTPDeliveryError("Email OTP delivery failed.") from exc
+
+            return {
+                "sent": True,
+                "expires_in": expires_in,
+                "resend_after": cooldown,
+            }
+
+    @classmethod
+    def _verify_code(cls, email, code, purpose, on_success=None, consume=True):
+        clean_email = str(email or "").strip().lower()
+        clean_code = str(code or "").strip()
+        if not clean_email or not re.fullmatch(r"\d{6}", clean_code):
+            raise ValidationError({"code": [cls.INVALID_CODE_MESSAGE]})
+
+        now = timezone.now()
+        failure = False
+        user = None
+        max_attempts = getattr(settings, "EMAIL_OTP_MAX_ATTEMPTS", 5)
+
+        with transaction.atomic():
+            user = User.objects.select_for_update().filter(email__iexact=clean_email).first()
+            challenge = None
+            if user:
+                challenge = EmailOTPChallenge.objects.select_for_update().filter(
+                    user=user,
+                    purpose=purpose,
+                    used=False,
+                ).order_by("-created_at").first()
+
+            if not challenge:
+                failure = True
+            elif challenge.expires_at <= now or challenge.attempts >= max_attempts:
+                challenge.used = True
+                challenge.save(update_fields=["used"])
+                failure = True
+            elif not check_password(clean_code, challenge.otp_hash):
+                challenge.attempts += 1
+                if challenge.attempts >= max_attempts:
+                    challenge.used = True
+                challenge.save(update_fields=["attempts", "used"])
+                failure = True
+            else:
+                if consume:
+                    challenge.used = True
+                    challenge.save(update_fields=["used"])
+                if on_success:
+                    on_success(user, now)
+
+        if failure:
+            raise ValidationError({"code": [cls.INVALID_CODE_MESSAGE]})
+        return user
+
+    @classmethod
+    def verify_first_login(cls, email, code):
+        def mark_verified(user, now):
+            user.first_login_email_verified = True
+            user.email_verified = True
+            user.save(update_fields=["first_login_email_verified", "email_verified"])
+            UserSession.objects.filter(user=user, is_active=True).update(
+                is_active=False,
+                revoked_at=now,
+            )
+
+        return cls._verify_code(
+            email,
+            code,
+            EmailOTPChallenge.PURPOSE_FIRST_LOGIN,
+            on_success=mark_verified,
         )
 
-        return user
+    @classmethod
+    def verify_password_reset_code(cls, email, code):
+        return cls._verify_code(
+            email,
+            code,
+            EmailOTPChallenge.PURPOSE_PASSWORD_RESET,
+            consume=False,
+        )
+
+    @classmethod
+    def reset_password(cls, email, code, new_password):
+        def update_password(user, now):
+            try:
+                validate_password(new_password, user=user)
+            except DjangoValidationError as exc:
+                raise ValidationError({"new_password": list(exc.messages)})
+            user.set_password(new_password)
+            user.save(update_fields=["password"])
+            UserSession.objects.filter(user=user, is_active=True).update(
+                is_active=False,
+                revoked_at=now,
+            )
+
+        return cls._verify_code(
+            email,
+            code,
+            EmailOTPChallenge.PURPOSE_PASSWORD_RESET,
+            on_success=update_password,
+        )
 
 
 # ==============================================================================
